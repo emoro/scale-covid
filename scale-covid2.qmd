@@ -1,0 +1,419 @@
+---
+title: "The scale of meta-populations in the US for epidemic spreading modeling"
+format: html
+author: "Esteban Moro"
+---
+
+```{r}
+library(tidyverse)
+library(tigris)
+library(sf)
+library(data.table)
+library(aricode)
+options(tigris_class = "sf")
+```
+
+
+
+## Load the MSAs in the US
+
+Load the Core Based Statistical Areas (CBSA), counties, and states (in the contiguous US)
+```{r load CBSA and counties}
+options(tigris_class = "sf")
+cbsa <- core_based_statistical_areas(year = 2019, cb = TRUE, progress=F)
+counties <- counties(year = 2019, cb = TRUE, progress=F)
+us_states <- states(cb = TRUE, year = 2019, progress=F) %>%
+  filter(!STUSPS %in% c("HI", "AK", "PR", "VI", "GU", "MP", "AS"))
+```
+
+Plot them together with the map of us. Only the continental. remove the cbsa that are not in the continental US
+```{r join them}
+cbsa_conus <- st_filter(cbsa, us_states, .predicate = st_intersects)
+counties_conus <- st_filter(counties, us_states, .predicate = st_intersects)
+library(ggplot2)
+ggplot() +
+  geom_sf(data = us_states, fill = "white", color = "black") +
+  geom_sf(data = cbsa_conus, aes(fill = NAME), alpha = 0.5
+  ) +
+  theme_minimal() +
+  theme(legend.position = "none")
+```
+
+Cross-walk between CBSA and counties
+```{r load crosswalk}
+cbsa_county <- read_csv("~/socialcapital/data/CBSA_counties_crosswalk.txt")
+```
+
+Load the flows in 2019 between counties using mobility data from [Safegraph](https://github.com/GeoDS/COVID19USFlows). Data comes from the . Select all the flows in 2019 and aggregatet them 
+```{r load flows}
+files <- list.files("/data/CUS/COVID19USFlows-WeeklyFlows/weekly_flows/county2county/", pattern = "weekly_county2county_2019_.*\\.csv$", full.names = TRUE)
+flows_2019 <- rbindlist(lapply(files,fread)) |>   
+  mutate(geoid_o = str_pad(as.character(geoid_o), width = 5, side = "left", pad = "0"),
+         geoid_d = str_pad(as.character(geoid_d), width = 5, side = "left", pad = "0")) |> 
+  group_by(geoid_o, geoid_d) %>%
+  summarise(pop_flows = sum(pop_flows), .groups = "drop")
+```
+
+Flows are very heterogeneous
+```{r}
+ggplot(flows_2019) + 
+  geom_density(aes(x=pop_flows)) + scale_x_log10()
+```
+
+## Graph analysis
+
+Discard very small flows:
+```{r}
+flows_2019_filt <- flows_2019 %>%
+  filter(pop_flows >= 10)
+```
+
+add the CBSA they belong to
+```{r add CBSAs to flows}
+flows_2019_filt <- flows_2019_filt %>%
+  left_join(cbsa_county %>% select(GEOID, cbsa), by = c("geoid_o" = "GEOID")) %>%
+  rename(cbsa_o = cbsa) %>%
+  left_join(cbsa_county %>% select(GEOID, cbsa), by = c("geoid_d" = "GEOID")) %>%
+  rename(cbsa_d = cbsa) |>
+  mutate(state_o = substr(geoid_o, 1, 2), 
+         state_d = substr(geoid_d, 1, 2))
+```
+
+Add the population of the counties from tidycensus
+```{r get population from tidycensus}
+library(tidycensus)
+county_pop <- get_acs(geography = "county", variables = "B01003_001", year = 2019, geometry = FALSE) %>%
+  select(GEOID, pop = estimate)
+```
+
+Add the populations of counties to the flows dataset
+```{r add populations to flows}
+flows_2019_filt <- flows_2019_filt %>%
+  left_join(county_pop, by = c("geoid_o" = "GEOID")) %>%
+  rename(pop_o = pop) %>%
+  left_join(county_pop, by = c("geoid_d" = "GEOID")) %>%
+  rename(pop_d = pop)
+```
+
+Calculate a probability of moving between the counties
+```{r calculate prob flows}
+flows_2019_filt <- flows_2019_filt %>%
+  mutate(prob_flow = pop_flows / pop_o)
+```
+
+Create the graph from flows using the probability as the edge weight
+```{r create the graph}
+library(igraph)
+g <- graph_from_data_frame(flows_2019_filt %>% select(geoid_o, geoid_d, pop_flows,prob_flow), directed = TRUE)
+E(g)$weight <- flows_2019_filt$prob_flow
+```
+
+## Communities 
+
+We calculate the communities in the graph using the Infomap algorithm and see how they align with the CBSAs and states. We use the Adjusted Mutual Information (AMI) as a measure of similarity between the communities and the CBSAs/states. 
+
+In most networks there is not a single "right" resolution for the communities, but rather a range of resolutions that can be interesting. The fact that we have different communities at different resolutions suggest a hierarchical structure of the communities, with smaller communities nested within larger ones.
+
+
+The Infomap algorithm has a resolution parameter that can be adjusted to find larger or smaller communities. Let's see how the AMI changes with the resolution parameter.
+
+```{r communities at different resolutions}
+g_u <- as.undirected(g, mode = "collapse", edge.attr.comb = list(weight = "sum", "ignore"))
+resolution_values <- seq(0.1, 10, by = 0.25)
+AMI_cbsa_list <- numeric(length(resolution_values))
+AMI_state_list <- numeric(length(resolution_values))
+n_comms_list <- numeric(length(resolution_values))
+for (i in seq_along(resolution_values)) {
+  cat(date(), " - Processing resolution:", resolution_values[i], "\n")
+  res <- resolution_values[i]
+  communities_res <- cluster_leiden(g_u, weights = E(g_u)$weight, 
+                                    resolution = res)
+  membership_res <- data.frame(geoid = V(g_u)$name, community = communities_res$membership) %>%
+    left_join(cbsa_county %>% select(GEOID, state, cbsa), by = c("geoid" = "GEOID")) %>%
+    rename(cbsa = cbsa)
+
+  membership_res_noNA <- membership_res %>%
+    filter(!is.na(cbsa), !is.na(state))
+
+  AMI_cbsa_list[i] <- AMI(membership_res_noNA$community, membership_res_noNA$cbsa)
+  AMI_state_list[i] <- AMI(membership_res_noNA$community, membership_res_noNA$state)
+  n_comms_list[i] <- length(unique(membership_res_noNA$community))
+}
+```
+Lets visualize the 
+```{r}
+nmi_df <- data.frame(resolution = resolution_values,
+                     AMI_cbsa = AMI_cbsa_list,
+                     AMI_state = AMI_state_list,
+                     ncomms = n_comms_list)
+g1 <- ggplot(nmi_df, aes(x = resolution)) +
+  geom_line(aes(y = AMI_cbsa, color = "AMI CBSA")) +
+  geom_line(aes(y = AMI_state, color = "AMI State")) +
+  labs(title = "AMI between communities \n& CBSAs/States\nfor diferent resolutions",
+       x = "Resolution", y = "AMI") +
+  scale_color_manual(values = c("AMI CBSA" = "darkblue", "AMI State" = "darkred")) +
+  theme_minimal() 
+g2 <- ggplot(nmi_df,aes(x=resolution,y=ncomms))+
+  geom_line() + labs(title="Number of communities \nvs Resolution",
+                     x = "Resolution",y="#Comms")+
+  theme_minimal()
+library(patchwork)
+g1 + g2
+  
+```
+As we can see, the AMI between communities and states is higher than the AMI between communities and CBGs for small resolutions, but as we increase the resolution, the AMI with CBSAs increases and becomes higher than the AMI with states. This suggests that at higher resolutions, the communities align better with CBSAs than with state. Note that even for higher resolutions the number of communities is still smaller than the number of counties (3220)
+
+Let's see how the communities look like for a specific resolution, for a sample of resolutions
+
+```{r communities at specific resolutions}
+sample_resolutions <- c(0.5, 1, 3, 6, 10)
+plot_list <- list()
+for (i in 1:length(sample_resolutions)) {
+  res <- sample_resolutions[i]
+  
+  communities_res <- cluster_leiden(
+    g_u,
+    weights = E(g_u)$weight,
+    resolution = res
+  )
+  
+  membership_res <- tibble(
+    GEOID = V(g_u)$name,
+    community = as.integer(communities_res$membership)
+  )
+  
+  membership_res <- membership_res |>
+    merge(cbsa_county %>% select(GEOID, cbsa, state), by = "GEOID", all.x = TRUE) |>
+    mutate(resolution = res)
+  
+  fwrite(membership_res, paste0("communities_resolution_", res, "_201901-201912.csv"))
+
+  # join membership onto counties sf
+  cnts <- counties_conus %>%
+    inner_join(membership_res, by = "GEOID") %>%
+    st_make_valid()
+
+  # dissolve/union counties by community to get community polygons + boundaries
+  comm_sf <- cnts %>%
+    group_by(community) %>%
+    summarize(geometry = st_union(geometry), .groups = "drop") %>%
+    st_make_valid()
+
+  # (optional) remove tiny pieces created by union/validity repairs
+  # adjust threshold as needed (here: 10 km^2)
+  comm_sf <- comm_sf %>%
+    mutate(area = as.numeric(st_area(geometry))) %>%
+    filter(area > (10e6)) %>%     # 10 km^2 in m^2 if your CRS is meters
+    select(-area)
+
+  n_comm <- n_distinct(membership_res$community)
+
+  p <- ggplot() +
+    geom_sf(data = us_states, fill = "white", color = "black", linewidth = 0.2) +
+
+    # faint counties for context
+    #geom_sf(data = cnts, fill = "grey85", color = "white", linewidth = 0.05) +
+
+    # community boundaries (this is the key layer)
+    geom_sf(data = comm_sf, fill = NA, color = "darkred", linewidth = 0.25) +
+
+    labs(
+      title = paste("Communities at resolution", res),
+      subtitle = paste("Number of communities:", n_comm),
+      fill = "Community"
+    ) +
+    theme_minimal() +
+    theme(
+      legend.position = "none",
+      plot.title = element_text(face = "bold")
+    )
+
+  plot_list[[i]] <- p
+}
+plot_list[[1]] + plot_list[[2]] + plot_list[[3]] + plot_list[[4]] + plot_list[[5]] +
+  plot_annotation(title = "Communities (red) at different resolutions") &
+  theme(plot.title = element_text(hjust = 0.5))
+```
+
+
+
+## During lockdown
+
+```{r load flows during lockdown}
+files <- list.files("/data/CUS/COVID19USFlows-WeeklyFlows/weekly_flows/county2county/", pattern = "weekly_county2county_2020_.*\\.csv$", full.names = TRUE)
+files <- files[grepl("2020_03",files) | grepl("2020_04",files) | grepl("2020_05",files) | grepl("2020_06",files)] 
+flows_2020 <- rbindlist(lapply(files,fread)) |>   
+  mutate(geoid_o = str_pad(as.character(geoid_o), width = 5, side = "left", pad = "0"),
+         geoid_d = str_pad(as.character(geoid_d), width = 5, side = "left", pad = "0")) |> 
+  group_by(geoid_o, geoid_d) %>%
+  summarise(pop_flows = sum(pop_flows), .groups = "drop")
+```
+
+Discard very small flows:
+```{r}
+flows_2020_filt <- flows_2020 %>%
+  filter(pop_flows >= 1)
+```
+
+add the CBSA they belong to
+```{r add CBSAs to flows during lockdown}
+flows_2020_filt <- flows_2020_filt %>%
+  left_join(cbsa_county %>% select(GEOID, cbsa), by = c("geoid_o" = "GEOID")) %>%
+  rename(cbsa_o = cbsa) %>%
+  left_join(cbsa_county %>% select(GEOID, cbsa), by = c("geoid_d" = "GEOID")) %>%
+  rename(cbsa_d = cbsa) |>
+  mutate(state_o = substr(geoid_o, 1, 2), 
+         state_d = substr(geoid_d, 1, 2))
+```
+
+Add the population of the counties from tidycensus
+```{r get population from tidycensus during lockdown}
+library(tidycensus)
+county_pop <- get_acs(geography = "county", variables = "B01003_001", year = 2020, geometry = FALSE) %>%
+  select(GEOID, pop = estimate)
+```
+
+Add the populations of counties to the flows dataset
+```{r add populations to flows during lockdown}
+flows_2020_filt <- flows_2020_filt %>%
+  left_join(county_pop, by = c("geoid_o" = "GEOID")) %>%
+  rename(pop_o = pop) %>%
+  left_join(county_pop, by = c("geoid_d" = "GEOID")) %>%
+  rename(pop_d = pop)
+```
+
+Calculate a probability of moving between the counties
+```{r calculate prob flows during lockdown}
+flows_2020_filt <- flows_2020_filt %>%
+  mutate(prob_flow = pop_flows / pop_o)
+```
+
+Create the graph from flows using the probability as the edge weight
+```{r create the graph during lockdown}
+library(igraph)
+g <- graph_from_data_frame(flows_2020_filt %>% select(geoid_o, geoid_d, pop_flows,prob_flow), directed = TRUE)
+E(g)$weight <- flows_2020_filt$prob_flow
+```
+
+Communities
+
+```{r communities at different resolutions during lockdown}
+g_u <- as.undirected(g, mode = "collapse", edge.attr.comb = list(weight = "sum", "ignore"))
+resolution_values <- seq(0.1, 2, by = 0.1)
+AMI_cbsa_list <- numeric(length(resolution_values))
+AMI_state_list <- numeric(length(resolution_values))
+n_comms_list <- numeric(length(resolution_values))
+for (i in seq_along(resolution_values)) {
+  cat(date(), " - Processing resolution:", resolution_values[i], "\n")
+  res <- resolution_values[i]
+  communities_res <- cluster_leiden(g_u, weights = E(g_u)$weight, 
+                                    resolution = res)
+  membership_res <- data.frame(geoid = V(g_u)$name, community = communities_res$membership) %>%
+    left_join(cbsa_county %>% select(GEOID, state, cbsa), by = c("geoid" = "GEOID")) %>%
+    rename(cbsa = cbsa)
+
+  membership_res_noNA <- membership_res %>%
+    filter(!is.na(cbsa), !is.na(state))
+
+  AMI_cbsa_list[i] <- AMI(membership_res_noNA$community, membership_res_noNA$cbsa)
+  AMI_state_list[i] <- AMI(membership_res_noNA$community, membership_res_noNA$state)
+  n_comms_list[i] <- length(unique(membership_res_noNA$community))
+}
+```
+Lets visualize the 
+```{r}
+nmi_df <- data.frame(resolution = resolution_values,
+                     AMI_cbsa = AMI_cbsa_list,
+                     AMI_state = AMI_state_list,
+                     ncomms = n_comms_list)
+g1 <- ggplot(nmi_df, aes(x = resolution)) +
+  geom_line(aes(y = AMI_cbsa, color = "AMI CBSA")) +
+  geom_line(aes(y = AMI_state, color = "AMI State")) +
+  labs(title = "AMI between communities \n& CBSAs/States\nfor diferent resolutions",
+       x = "Resolution", y = "AMI") +
+  scale_color_manual(values = c("AMI CBSA" = "darkblue", "AMI State" = "darkred")) +
+  theme_minimal() 
+g2 <- ggplot(nmi_df,aes(x=resolution,y=ncomms))+
+  geom_line() + labs(title="Number of communities \nvs Resolution",
+                     x = "Resolution",y="#Comms")+
+  theme_minimal()
+library(patchwork)
+g1 + g2
+  
+```
+
+For the mobility network during COVID lockdown, we see that the community structure collapses before resolution 1.0 and all nodes belong to a nearly single-node communities. This is a reflection of that, during lockdown, cross-county mobility ties weaken substantially. 
+
+This does not imply that the network becomes random or unstructured. Rather, its structure shifts toward a much finer spatial scale, since most of the mobility during lockdown was within counties.
+
+
+```{r communities at specific resolutions during lockdown}
+sample_resolutions <- c(0.5, 1, 3, 6, 10)
+plot_list <- list()
+for (i in 1:length(sample_resolutions)) {
+  res <- sample_resolutions[i]
+  
+  communities_res <- cluster_leiden(
+    g_u,
+    weights = E(g_u)$weight,
+    resolution = res
+  )
+  
+  membership_res <- tibble(
+    GEOID = V(g_u)$name,
+    community = as.integer(communities_res$membership)
+  )
+  
+  membership_res <- membership_res |>
+    merge(cbsa_county %>% select(GEOID, cbsa, state), by = "GEOID", all.x = TRUE) |>
+    mutate(resolution = res)
+  
+  fwrite(membership_res, paste0("communities_resolution_", res, "_202003-202006.csv"))
+
+  # join membership onto counties sf
+  cnts <- counties_conus %>%
+    inner_join(membership_res, by = "GEOID") %>%
+    st_make_valid()
+
+  # dissolve/union counties by community to get community polygons + boundaries
+  comm_sf <- cnts %>%
+    group_by(community) %>%
+    summarize(geometry = st_union(geometry), .groups = "drop") %>%
+    st_make_valid()
+
+  # (optional) remove tiny pieces created by union/validity repairs
+  # adjust threshold as needed (here: 10 km^2)
+  comm_sf <- comm_sf %>%
+    mutate(area = as.numeric(st_area(geometry))) %>%
+    filter(area > (10e6)) %>%     # 10 km^2 in m^2 if your CRS is meters
+    select(-area)
+
+  n_comm <- n_distinct(membership_res$community)
+
+  p <- ggplot() +
+    geom_sf(data = us_states, fill = "white", color = "black", linewidth = 0.2) +
+
+    # faint counties for context
+    #geom_sf(data = cnts, fill = "grey85", color = "white", linewidth = 0.05) +
+
+    # community boundaries (this is the key layer)
+    geom_sf(data = comm_sf, fill = NA, color = "darkred", linewidth = 0.25) +
+
+    labs(
+      title = paste("Communities at resolution", res),
+      subtitle = paste("Number of communities:", n_comm),
+      fill = "Community"
+    ) +
+    theme_minimal() +
+    theme(
+      legend.position = "none",
+      plot.title = element_text(face = "bold")
+    )
+
+  plot_list[[i]] <- p
+}
+plot_list[[1]] + plot_list[[2]] + plot_list[[3]] + plot_list[[4]] + plot_list[[5]] +
+  plot_annotation(title = "Communities (red) at different resolutions") &
+  theme(plot.title = element_text(hjust = 0.5))
+```
+

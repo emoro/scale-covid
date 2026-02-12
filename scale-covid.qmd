@@ -1,0 +1,389 @@
+---
+title: "The scale of meta-populations in the US for epidemic spreading modeling"
+format: html
+author: "Esteban Moro"
+---
+
+```{r}
+library(tidyverse)
+library(tigris)
+library(sf)
+library(data.table)
+options(tigris_class = "sf")
+```
+
+
+
+## Load the MSAs in the US
+
+Load the Core Based Statistical Areas (CBSA), counties, and states (in the contiguous US)
+```{r}
+options(tigris_class = "sf")
+cbsa <- core_based_statistical_areas(year = 2019, cb = TRUE, progress=F)
+counties <- counties(year = 2019, cb = TRUE, progress=F)
+us_states <- states(cb = TRUE, year = 2019, progress=F) %>%
+  filter(!STUSPS %in% c("HI", "AK", "PR", "VI", "GU", "MP", "AS"))
+```
+
+Plot them together with the map of us. Only the continental. remove the cbsa that are not in the continental US
+```{r}
+cbsa_conus <- st_filter(cbsa, us_states, .predicate = st_intersects)
+counties_conus <- st_filter(counties, us_states, .predicate = st_intersects)
+library(ggplot2)
+ggplot() +
+  geom_sf(data = us_states, fill = "white", color = "black") +
+  geom_sf(data = cbsa_conus, aes(fill = NAME), alpha = 0.5
+  ) +
+  theme_minimal() +
+  theme(legend.position = "none")
+```
+
+Cross-walk between CBSA and counties
+```{r}
+cbsa_county <- read_csv("~/socialcapital/data/CBSA_counties_crosswalk.txt")
+```
+
+Load the flows in 2019 between counties using mobility data from [Safegraph](https://github.com/GeoDS/COVID19USFlows). Data comes from the . Select all the flows in 2019 and aggregatet them 
+```{r}
+files <- list.files("/data/CUS/COVID19USFlows-WeeklyFlows/weekly_flows/county2county/", pattern = "weekly_county2county_2019_.*\\.csv$", full.names = TRUE)
+flows_2019 <- rbindlist(lapply(files,fread)) |>   
+  mutate(geoid_o = str_pad(as.character(geoid_o), width = 5, side = "left", pad = "0"),
+         geoid_d = str_pad(as.character(geoid_d), width = 5, side = "left", pad = "0")) |> 
+  group_by(geoid_o, geoid_d) %>%
+  summarise(pop_flows = sum(pop_flows), .groups = "drop")
+```
+
+Flows are very heterogeneous
+```{r}
+ggplot(flows_2019) + 
+  geom_density(aes(x=pop_flows)) + scale_x_log10()
+```
+
+## Graph analysis
+
+Discard very small flows:
+```{r}
+flows_2019_filt <- flows_2019 %>%
+  filter(pop_flows >= 10)
+```
+
+add the CBSA they belong to
+```{r}
+flows_2019_filt <- flows_2019_filt %>%
+  left_join(cbsa_county %>% select(GEOID, cbsa), by = c("geoid_o" = "GEOID")) %>%
+  rename(cbsa_o = cbsa) %>%
+  left_join(cbsa_county %>% select(GEOID, cbsa), by = c("geoid_d" = "GEOID")) %>%
+  rename(cbsa_d = cbsa) |>
+  mutate(state_o = substr(geoid_o, 1, 2), 
+         state_d = substr(geoid_d, 1, 2))
+```
+
+Add the population of the counties from tidycensus
+```{r}
+library(tidycensus)
+county_pop <- get_acs(geography = "county", variables = "B01003_001", year = 2019, geometry = FALSE) %>%
+  select(GEOID, pop = estimate)
+```
+
+Add the populations of counties to the flows dataset
+```{r}
+flows_2019_filt <- flows_2019_filt %>%
+  left_join(county_pop, by = c("geoid_o" = "GEOID")) %>%
+  rename(pop_o = pop) %>%
+  left_join(county_pop, by = c("geoid_d" = "GEOID")) %>%
+  rename(pop_d = pop)
+```
+
+Calculate a probability of moving between the counties
+```{r}
+flows_2019_filt <- flows_2019_filt %>%
+  mutate(prob_flow = pop_flows / pop_o)
+```
+
+Create the graph from flows using the probability as the edge weight
+```{r}
+library(igraph)
+g <- graph_from_data_frame(flows_2019_filt %>% select(geoid_o, geoid_d, pop_flows,prob_flow), directed = TRUE)
+E(g)$weight <- flows_2019_filt$prob_flow
+```
+
+Calculate the communities
+```{r}
+communities <- cluster_infomap(g, e.weights = E(g)$weight)
+membership_df <- data.frame(geoid = V(g)$name, community = communities$membership)
+membership_df <- membership_df %>%
+  left_join(cbsa_county %>% select(GEOID, state, cbsa), by = c("geoid" = "GEOID")) %>%
+  rename(cbsa = cbsa) 
+```
+
+Let's see how many unique communities we have
+```{r}
+num_communities <- length(unique(membership_df$community))
+num_states <- length(unique(membership_df$state))
+num_cbsas <- length(unique(membership_df$cbsa))
+cat("Number of communities:",num_communities,"\n")
+cat("Number of states:",num_states,"\n")
+cat("Number of cbsas:",num_cbsas,"\n")
+```
+
+Plot the counties colored by community
+```{r}
+counties_communities <- counties_conus %>%
+  left_join(membership_df, by = c("GEOID" = "geoid"))
+ggplot() +
+  geom_sf(data = counties_communities, aes(fill = as.factor(community)), color = NA) +
+  geom_sf(data = us_states, fill = NA, color = "black") + 
+  theme_minimal() +
+  theme(legend.position = "none")
+```
+
+Calculate the NMI (Normalized Mutual Information) between the communities and the states and the cbsa to see their overlap
+```{r}
+membership_df_noNA <- membership_df %>%
+  filter(!is.na(cbsa), !is.na(state))
+nmi_state <- compare(membership_df_noNA$community, membership_df_noNA$state, method = "nmi")
+nmi_cbsa <- compare(membership_df_noNA$community, membership_df_noNA$cbsa, method = "nmi")
+nmi_state
+nmi_cbsa
+```
+
+As you can see it is a little bit bigger for cbsas than for states. However, most cbsas are quite small. Let's restrict to cbsas with more than 1 million inhabitants
+
+```{r}
+cbsa_pop <- membership_df_noNA %>%
+  left_join(county_pop, by = c("geoid" = "GEOID")) %>%
+  group_by(cbsa) %>%
+  summarise(total_pop = sum(pop, na.rm = TRUE), .groups = "drop")
+large_cbsas <- cbsa_pop %>%
+  filter(total_pop >= 1e6) %>%
+  pull(cbsa)
+membership_df_large_cbsa <- membership_df_noNA %>%
+  filter(cbsa %in% large_cbsas)
+nmi_large_cbsa <- compare(membership_df_large_cbsa$community, membership_df_large_cbsa$cbsa, method = "nmi")
+nmi_large_state <- compare(membership_df_large_cbsa$community, membership_df_large_cbsa$state, method = "nmi")
+cat("NMI for large cbsas:", nmi_large_cbsa, "\n")
+cat("NMI for states (large cbsas subset):", nmi_large_state, "\n")
+```
+As you can see the NMI for large cbsas is much larger than for states.
+
+
+Another fair comparison is to consider only cbsas that cross state borders
+```{r}
+cbsa_states <- membership_df_noNA %>%
+  group_by(cbsa) %>%
+  summarise(num_states = n_distinct(state), .groups = "drop")
+cross_state_cbsas <- cbsa_states %>%
+  filter(num_states > 1) %>%
+  pull(cbsa)
+membership_df_cross_state <- membership_df_noNA %>%
+  filter(cbsa %in% cross_state_cbsas)
+nmi_cross_state_cbsa <- compare(membership_df_cross_state$community, membership_df_cross_state$cbsa, method = "nmi")
+nmi_cross_state_state <- compare(membership_df_cross_state$community, membership_df_cross_state$state, method = "nmi")
+cat("NMI for cross-state cbsas:", nmi_cross_state_cbsa, "\n")
+cat("NMI for states (cross-state cbsas subset):", nmi_cross_state_state, "\n")
+```
+
+Once again we see that communities are better expressed across cbsas than states.
+
+## Another way
+
+```{r}
+df <- membership_df %>%
+  filter(!is.na(cbsa), !is.na(state)) %>%
+  transmute(
+    geoid,
+    community = as.character(community),
+    cbsa      = as.character(cbsa),
+    state     = as.character(state)
+  )
+```
+
+Use Adjusted Mutual Information (AMI) as your primary metric (it corrects for chance), and also report NMI for familiarity.
+
+```{r}
+library(aricode)
+
+score <- list(
+  nmi_cbsa  = NMI(df$community, df$cbsa),
+  nmi_state = NMI(df$community, df$state),
+  ami_cbsa  = AMI(df$community, df$cbsa),
+  ami_state = AMI(df$community, df$state)
+)
+
+score
+score$ami_cbsa - score$ami_state
+```
+Permutation
+
+```{r}
+set.seed(1)
+B <- 1000
+
+perm_ami_cbsa <- replicate(B, {
+  AMI(df$community, sample(df$cbsa))
+})
+
+perm_ami_state <- replicate(B, {
+  AMI(df$community, sample(df$state))
+})
+
+obs_diff <- AMI(df$community, df$cbsa) - AMI(df$community, df$state)
+
+perm_diff <- perm_ami_cbsa - perm_ami_state
+
+p_value <- mean(perm_diff >= obs_diff)
+
+c(obs_diff = obs_diff, p_value = p_value)
+```
+
+## Resolution
+The Infomap algorithm has a resolution parameter that can be adjusted to find larger or smaller communities. Let's see how the NMI changes with the resolution parameter.
+
+```{r}
+g_u <- as.undirected(g, mode = "collapse", edge.attr.comb = list(weight = "sum", "ignore"))
+resolution_values <- seq(0.1, 10, by = 0.25)
+nmi_cbsa_list <- numeric(length(resolution_values))
+nmi_state_list <- numeric(length(resolution_values))
+n_comms_list <- numeric(length(resolution_values))
+for (i in seq_along(resolution_values)) {
+  cat(date(), " - Processing resolution:", resolution_values[i], "\n")
+  res <- resolution_values[i]
+  communities_res <- cluster_leiden(g_u, weights = E(g_u)$weight, 
+                                    resolution = res)
+  membership_res <- data.frame(geoid = V(g_u)$name, community = communities_res$membership) %>%
+    left_join(cbsa_county %>% select(GEOID, state, cbsa), by = c("geoid" = "GEOID")) %>%
+    rename(cbsa = cbsa)
+
+  membership_res_noNA <- membership_res %>%
+    filter(!is.na(cbsa), !is.na(state))
+
+  nmi_cbsa_list[i] <- AMI(membership_res_noNA$community, membership_res_noNA$cbsa)
+  nmi_state_list[i] <- AMI(membership_res_noNA$community, membership_res_noNA$state)
+  n_comms_list[i] <- length(unique(membership_res_noNA$community))
+}
+```
+
+```{r}
+nmi_df <- data.frame(resolution = resolution_values,
+                     nmi_cbsa = nmi_cbsa_list,
+                     nmi_state = nmi_state_list,
+                     ncomms = n_comms_list)
+g1 <- ggplot(nmi_df, aes(x = resolution)) +
+  geom_line(aes(y = nmi_cbsa, color = "AMI CBSA")) +
+  geom_line(aes(y = nmi_state, color = "AMI State")) +
+  labs(title = "AMI between communities and CBSAs/States vs Resolution",
+       x = "Resolution", y = "AMI") +
+  scale_color_manual(values = c("AMI CBSA" = "blue", "AMI State" = "red")) +
+  theme_minimal() 
+g2 <- ggplot(nmi_df,aes(x=resolution,y=ncomms))+
+  geom_line() + labs(title="Number of communities vs Resolution",
+                     x = "Resolution",y="#Comms")+
+  theme_minimal()
+library(patchwork)
+g1 + g2
+  
+```
+
+
+## Communities within states
+
+Another interesting analysis is to that in states that have different cbsas, the communities align with the cbsas more than with the states. Let's calculate the communities for the mobility graph within each state and see how they align with the cbsas in that state. 
+
+We choose only states with more than 3 msas
+```{r}
+# States that have 3+ MSAs
+states_3plus_msas <- membership_df_noNA %>%
+  group_by(state) %>%
+  summarise(n_msas = n_distinct(cbsa),
+            n_counties = n_distinct(geoid), .groups = "drop") %>%
+  filter(n_msas >= 3 & n_counties >= 10) %>%
+  pull(state)
+```
+
+Let see the communities and CBSAs for Texas, for example:
+```{r}
+graph_tx <- induced_subgraph(g, vids = which(substr(V(g)$name, 1, 2) == "48"))
+communities_tx <- cluster_infomap(graph_tx, e.weights = E(graph_tx)$weight)
+membership_tx <- data.frame(geoid = V(graph_tx)$name, community = communities_tx$membership) 
+```
+Plot the counties in Texas colored by community
+```{r}
+counties_tx <- counties_conus %>%
+  filter(STATEFP == "48") %>%
+  left_join(membership_tx, by = c("GEOID" = "geoid")) %>%
+  left_join(cbsa_county %>% select(GEOID, cbsa), by = c("GEOID" = "GEOID"))
+cbsa_TX <- st_filter(cbsa, us_states |> filter(STUSPS=="TX"), .predicate = st_intersects)
+ggplot() +
+  geom_sf(data = counties_tx, aes(fill = as.factor(community)), color = NA) +
+  geom_sf(data = cbsa_TX, fill = NA, color = "black") + 
+  theme_minimal() +
+  theme(legend.position = "none")
+```
+
+Calculate the NMI between the communities found within each state and the states and cbsas
+```{r}
+nmi_state_list <- data.frame(state = character(), 
+                             n_counties = numeric(),
+                             n_comms = numeric(),
+                             n_cbsas = numeric(),
+                             nmi_cbsa = numeric())
+for (st in states_3plus_msas) {
+
+  # counties in this state
+  membership_state <- membership_df_noNA %>% filter(state == st)
+
+  # get vertex ids in this state
+  vids <- match(membership_state$geoid, V(g)$name)
+  vids <- vids[!is.na(vids)]
+
+  if (length(vids) > 0) {
+    # subgraph for the state
+    g_state <- induced_subgraph(g, vids = vids)
+
+    # community detection **within this state**
+    comm_state <- cluster_infomap(g_state, e.weights = E(g_state)$weight)
+
+    # align membership by geoid
+    membership_state <- membership_state %>%
+      select(geoid, cbsa) %>%
+      left_join(
+        data.frame(geoid = V(g_state)$name,
+                   community = comm_state$membership),
+        by = "geoid"
+      )
+
+    # compute NMI communities vs MSAs
+    nmi_cbsa_val <- compare(membership_state$community, 
+                            membership_state$cbsa, 
+                            method = "nmi")
+
+    # store result
+    nmi_state_list <- rbind(nmi_state_list,
+      data.frame(state = st, n_counties = length(vids),
+                 n_comms = length(unique(membership_state$community)),
+                 n_cbsas = length(unique(membership_state$cbsa)),
+                 nmi_cbsa = nmi_cbsa_val)
+    )
+  }
+}
+nmi_state_list
+```
+```{r}
+ggplot(nmi_state_list, aes(x = reorder(state, -nmi_cbsa), y = nmi_cbsa)) +
+  geom_bar(stat = "identity", fill = "steelblue") +
+  coord_flip() +
+  labs(title = "NMI between communities and CBSAs within states with 3+ CBSAs",
+       x = "State", y = "NMI (Communities vs CBSAs)") +
+  theme_minimal()
+```
+Apart from the small states in which the graph only contains a community, we see that for the large states (NY, CA, TX, FL, IL, PA, OH, MA) the NMI is quite high, indicating that the communities found within the states align well with the CBSAs.
+
+
+## Conclusions:
+
+CBSAs are a better representation of mobility-based communities than states, especially when considering large CBSAs or those that cross state borders. This suggests that CBSAs may be more effective for modeling epidemic spread based on human mobility patterns.
+
+One thing that we found is that communities are even larger than states. This could be due to the resolution of our community finding algorithm and the threshold we used to filter the flows. But this shows that maybe the right scale for epidemics is even larger than states or CBSAs. Further research is needed to explore this idea.
+
+
+
